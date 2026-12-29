@@ -26,7 +26,6 @@ constexpr size_t kMaxEntries = 300;
 // that is there and being told there are no matches is worse than a pause.
 // Only ever paid once per tip, and only for a folder big enough to truncate.
 constexpr size_t kMaxFilterEntries = 20000;
-constexpr int kPreviewEdge = 480;  // longest side of the thumbnail, in pixels
 constexpr int kMaxProbeAttempts = 8;
 
 // Only the leading part of a tab opens its drop-down, so the rest of the tab
@@ -543,7 +542,8 @@ void SubfolderTipFeature::RequestPreview(const std::wstring& path, const RECT& a
     preview_.Hide();
     EE_INFO(L"preview: thumbnail for '%s' token=%llu", path.c_str(),
             static_cast<unsigned long long>(preview_token_));
-    thumbnails_.Request(path, kPreviewEdge, preview_token_);
+    const int edge = PreviewEdgePixels(Config().previewSize.load(std::memory_order_relaxed));
+    thumbnails_.Request(path, edge, preview_token_);
 }
 
 void SubfolderTipFeature::OnThumbnail(uint64_t token, HBITMAP bitmap) {

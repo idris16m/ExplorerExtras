@@ -31,7 +31,26 @@ std::wstring ReadString(const std::wstring& path, const wchar_t* key) {
     return value;
 }
 
+void WriteInt(const std::wstring& path, const wchar_t* key, int value) {
+    WritePrivateProfileStringW(kSection, key, std::to_wstring(value).c_str(), path.c_str());
+}
+
+int ValidPreviewSize(int index) {
+    return index < 0 || index >= kPreviewSizeCount ? 1 : index;
+}
+
 }  // namespace
+
+int PreviewEdgePixels(int preview_size) {
+    static constexpr int kEdges[kPreviewSizeCount] = {320, 480, 640, 800, 1080};
+    return kEdges[ValidPreviewSize(preview_size)];
+}
+
+const wchar_t* PreviewSizeName(int preview_size) {
+    static constexpr const wchar_t* kNames[kPreviewSizeCount] = {
+        L"Small", L"Medium", L"Large", L"Extra large", L"Extra extra large"};
+    return kNames[ValidPreviewSize(preview_size)];
+}
 
 Settings LoadSettings() {
     Settings s;
@@ -44,6 +63,8 @@ Settings LoadSettings() {
     s.filePreviews = ReadBool(path, L"FilePreviews", s.filePreviews);
     s.mediaPlayback = ReadBool(path, L"MediaPlayback", s.mediaPlayback);
     s.mediaAutoPlay = ReadBool(path, L"MediaAutoPlay", s.mediaAutoPlay);
+    s.previewSize = ValidPreviewSize(
+        GetPrivateProfileIntW(kSection, L"PreviewSize", s.previewSize, path.c_str()));
     s.rememberRecentFolders = ReadBool(path, L"RememberRecentFolders", s.rememberRecentFolders);
     s.runAtStartup = ReadBool(path, L"RunAtStartup", s.runAtStartup);
     s.checkForUpdates = ReadBool(path, L"CheckForUpdates", s.checkForUpdates);
@@ -62,6 +83,7 @@ void SaveSettings(const Settings& settings) {
     WriteBool(path, L"FilePreviews", settings.filePreviews);
     WriteBool(path, L"MediaPlayback", settings.mediaPlayback);
     WriteBool(path, L"MediaAutoPlay", settings.mediaAutoPlay);
+    WriteInt(path, L"PreviewSize", settings.previewSize);
     WriteBool(path, L"RememberRecentFolders", settings.rememberRecentFolders);
     WriteBool(path, L"RunAtStartup", settings.runAtStartup);
     WriteBool(path, L"CheckForUpdates", settings.checkForUpdates);
@@ -83,6 +105,7 @@ void ApplyToConfig(const Settings& settings) {
     Config().filePreviews.store(settings.filePreviews, std::memory_order_relaxed);
     Config().mediaPlayback.store(settings.mediaPlayback, std::memory_order_relaxed);
     Config().mediaAutoPlay.store(settings.mediaAutoPlay, std::memory_order_relaxed);
+    Config().previewSize.store(ValidPreviewSize(settings.previewSize), std::memory_order_relaxed);
     Config().rememberRecentFolders.store(settings.rememberRecentFolders, std::memory_order_relaxed);
 }
 

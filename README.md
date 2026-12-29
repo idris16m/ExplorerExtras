@@ -25,6 +25,7 @@ Rest the pointer on a folder and its contents appear beside it. Rest on a file a
 | Double-click empty space to go up a folder | ✅ |
 | Hover a folder for a drill-down subfolder tip | ✅ |
 | Hover a file for a preview, media included | ✅ |
+| Adjustable image preview size (up to 1080 px for 4K displays) | ✅ |
 | Same tip from a tab, address-bar crumb or navigation pane | ✅ |
 | Drop files into a tip, springing folders open as you go | ✅ |
 | Type to filter an open tip | ✅ |

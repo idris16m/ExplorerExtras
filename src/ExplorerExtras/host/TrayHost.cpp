@@ -403,6 +403,11 @@ void TrayHost::OnCommand(UINT id) {
             PersistAndApply();
             break;
 
+        case IDM_PREVIEW_SIZE:
+            settings_.previewSize = (settings_.previewSize + 1) % kPreviewSizeCount;
+            PersistAndApply();
+            break;
+
         case IDM_RUN_AT_STARTUP:
             settings_.runAtStartup = !settings_.runAtStartup;
             SetAutoStartEnabled(settings_.runAtStartup);

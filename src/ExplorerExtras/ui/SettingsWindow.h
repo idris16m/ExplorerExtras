@@ -35,7 +35,7 @@
 
 namespace ee {
 
-enum class RowKind { Section, Toggle, Buttons };
+enum class RowKind { Section, Toggle, Buttons, Choice };
 
 // Which corners of a row are rounded. A group of rows is one rounded shape:
 // the header rounds the top, the last row rounds the bottom, and everything

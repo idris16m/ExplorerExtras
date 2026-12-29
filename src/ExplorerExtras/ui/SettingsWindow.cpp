@@ -36,6 +36,7 @@ struct Row {
     const wchar_t* second_label;  // Buttons rows only
     UINT second_command;
     wchar_t glyph;  // Segoe Fluent Icons, or 0 for none
+    int Settings::* choice = nullptr;  // Choice rows only: index into the size list
 };
 
 namespace {
@@ -98,6 +99,9 @@ const Row kRows[] = {
      IDM_MEDIA_PLAYBACK, 1, nullptr, 0, 0},
     {RowKind::Toggle, L"Start playing on hover", nullptr, &Settings::mediaAutoPlay,
      IDM_MEDIA_AUTOPLAY, 1, nullptr, 0, 0},
+    {RowKind::Choice, L"Image preview size",
+     L"Click to change. Larger sizes suit high-resolution or 4K monitors.",
+     nullptr, IDM_PREVIEW_SIZE, 1, nullptr, 0, 0, &Settings::previewSize},
 
     {RowKind::Section, L"Getting around", nullptr, nullptr, 0, 0, nullptr, 0, 0},
     {RowKind::Toggle, L"Double-click empty space to go up", nullptr,
@@ -145,6 +149,7 @@ bool RowEnabled(const Settings& s, UINT command) {
         case IDM_FOLDER_COUNTS:
             return s.enabled && s.subfolderTips;
         case IDM_MEDIA_PLAYBACK:
+        case IDM_PREVIEW_SIZE:
             return s.enabled && s.filePreviews;
         case IDM_MEDIA_AUTOPLAY:
             return s.enabled && s.filePreviews && s.mediaPlayback;
@@ -556,6 +561,17 @@ void SettingsWindow::BuildControls() {
                 break;
             }
 
+            case RowKind::Choice: {
+                // A card-sized button that hands the host the command id; the
+                // host advances the value and calls Refresh to redraw it.
+                const HWND button = CreateWindowExW(
+                    0, L"BUTTON", row.label, common | BS_PUSHBUTTON, 0, 0, 10, 10, window_,
+                    reinterpret_cast<HMENU>(static_cast<UINT_PTR>(row.command)), instance_, nullptr);
+                SendMessageW(button, WM_SETFONT, reinterpret_cast<WPARAM>(font_), TRUE);
+                controls_.push_back({button, row.command, RowKind::Choice, &row, i});
+                break;
+            }
+
             case RowKind::Buttons: {
                 const HWND button = CreateWindowExW(
                     0, L"BUTTON", row.label, common | BS_PUSHBUTTON, 0, 0, 10, 10, window_,
@@ -594,6 +610,17 @@ int SettingsWindow::NaturalWidth() {
                 const int furniture = TextLeftFor(row) + Scale(kStateGapDip * 2, dpi_) +
                                       TextWidth(dc, font_, L"Off") + Scale(kTrackWidthDip, dpi_) +
                                       Scale(kCardPadDip, dpi_) + chevron_width;
+                const wchar_t* note = NoteFor(row);
+                width = furniture + std::max(TextWidth(dc, font_, row.label),
+                                             note ? TextWidth(dc, note_font_, note) : 0);
+                break;
+            }
+            case RowKind::Choice: {
+                // Room for the widest value name plus its chevron on the right.
+                const int furniture = TextLeftFor(row) + Scale(kStateGapDip * 2, dpi_) +
+                                      TextWidth(dc, font_, L"Extra extra large") +
+                                      Scale(kChevronPx, dpi_) + Scale(kCardPadDip, dpi_) +
+                                      chevron_width;
                 const wchar_t* note = NoteFor(row);
                 width = furniture + std::max(TextWidth(dc, font_, row.label),
                                              note ? TextWidth(dc, note_font_, note) : 0);
@@ -676,6 +703,7 @@ void SettingsWindow::Layout() {
                 break;
             }
 
+            case RowKind::Choice:
             case RowKind::Toggle: {
                 const int height =
                     Scale(NoteFor(row) ? kCardWithNoteDip : kCardHeightDip, dpi_);
@@ -1108,16 +1136,37 @@ void SettingsWindow::PaintCard(NMCUSTOMDRAW* custom, Control& control) {
         const wchar_t* note = control.row ? NoteFor(*control.row) : nullptr;
         const int chevron_room = control.child ? Scale(kChevronWidthDip, dpi_) : 0;
 
-        // "On" or "Off" beside the switch, the way Windows labels its own.
-        const wchar_t* state = on ? L"On" : L"Off";
+        // A choice row shows its current value on the right, next to a
+        // chevron; a toggle row shows "On" or "Off" beside its switch.
+        const bool choice = control.kind == RowKind::Choice;
+        std::wstring choice_value;
+        if (choice) {
+            const int index = (control.row && control.row->choice && settings_)
+                                  ? settings_->*(control.row->choice)
+                                  : 1;
+            choice_value = PreviewSizeName(index);
+        }
+        const wchar_t* state = choice ? choice_value.c_str() : (on ? L"On" : L"Off");
         SelectObject(memory, font_);
         SIZE state_extent{};
         GetTextExtentPoint32W(memory, state, static_cast<int>(wcslen(state)), &state_extent);
-        const int track_left = width - pad - chevron_room - Scale(kTrackWidthDip, dpi_);
-        RECT state_rect{track_left - Scale(kStateGapDip, dpi_) - state_extent.cx, 0,
-                        track_left - Scale(kStateGapDip, dpi_), height};
+        const int right_edge = width - pad - chevron_room;
+        const int state_right =
+            choice ? right_edge - Scale(kChevronPx + kStateGapDip, dpi_)
+                   : right_edge - Scale(kTrackWidthDip, dpi_) - Scale(kStateGapDip, dpi_);
+        RECT state_rect{state_right - state_extent.cx, 0, state_right, height};
         SetTextColor(memory, ink);
         DrawTextW(memory, state, -1, &state_rect, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+
+        if (choice && chevron_font_) {
+            SelectObject(memory, chevron_font_);
+            SetTextColor(memory, ink);
+            const wchar_t glyph[2] = {L'\xE70D', L'\0'};
+            RECT arrow{right_edge - Scale(kChevronPx, dpi_), 0, right_edge, height};
+            DrawTextW(memory, glyph, 1, &arrow,
+                      DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOCLIP);
+            SelectObject(memory, font_);
+        }
 
         // A row inside a group has no icon of its own; its text lines up with
         // the title of the row that opened it.

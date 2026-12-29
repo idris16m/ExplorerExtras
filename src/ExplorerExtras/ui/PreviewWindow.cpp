@@ -19,6 +19,7 @@ using std::min;
 #include <gdiplus.h>
 
 #include "../core/Logging.h"
+#include "../core/Settings.h"
 #include "../core/ShellItems.h"
 #include "Motion.h"
 
@@ -84,9 +85,6 @@ Gdiplus::Color AccentColour(bool dark) {
     return GdiColor(accent);
 }
 
-// The longest side an animation is drawn at. The same figure the thumbnails
-// use, so a GIF preview is the size of the picture it replaces.
-constexpr int kAnimationEdge = 480;
 
 // Roomy enough to actually read a page of a PDF or a screenful of code.
 constexpr int kHandlerWidthDip = 560;
@@ -441,14 +439,17 @@ bool PreviewWindow::ShowAnimation(HINSTANCE instance, const std::wstring& path, 
 
     Hide();
 
-    // Scaled down to the thumbnail's edge, never up: a 32-pixel emoji GIF
-    // blown up to 480 is a worse picture than the one it started as.
+    // Scaled down to the image-preview edge, never up: a 32-pixel emoji GIF
+    // blown up to 480 is a worse picture than the one it started as. The edge
+    // is the one the thumbnails use, so a GIF preview is the size of the
+    // picture it replaces.
+    const int edge = PreviewEdgePixels(Config().previewSize.load(std::memory_order_relaxed));
     const SIZE natural = image.Size();
     SIZE content = natural;
     const LONG longest = std::max(natural.cx, natural.cy);
-    if (longest > kAnimationEdge) {
-        content.cx = std::max<LONG>(1, natural.cx * kAnimationEdge / longest);
-        content.cy = std::max<LONG>(1, natural.cy * kAnimationEdge / longest);
+    if (longest > edge) {
+        content.cx = std::max<LONG>(1, natural.cx * edge / longest);
+        content.cy = std::max<LONG>(1, natural.cy * edge / longest);
     }
 
     if (!CreateFrame(instance, path, content, avoid, 0, true)) {

@@ -17,6 +17,10 @@ struct Settings {
     // Only meaningful when mediaPlayback is on: whether hovering starts
     // playback, or opens the preview paused waiting for the play button.
     bool mediaAutoPlay = true;
+    // Longest side, in pixels, of the thumbnail an image preview is drawn from -
+    // an index into PreviewEdgePixels(), for high-resolution monitors where the
+    // default looks small.
+    int previewSize = 1;
     // Keep a list of folders that have been open, for the tray menu to offer.
     bool rememberRecentFolders = true;
     bool runAtStartup = true;
@@ -45,7 +49,13 @@ struct RuntimeConfig {
     std::atomic<bool> mediaPlayback{true};
     std::atomic<bool> mediaAutoPlay{true};
     std::atomic<bool> rememberRecentFolders{true};
+    std::atomic<int> previewSize{1};
 };
+
+// The image preview sizes, smallest first. Medium is the original 480 px.
+constexpr int kPreviewSizeCount = 5;
+int PreviewEdgePixels(int preview_size);
+const wchar_t* PreviewSizeName(int preview_size);
 
 RuntimeConfig& Config();
 void ApplyToConfig(const Settings& settings);
