@@ -38,6 +38,10 @@ jobs:
           $name = "ExplorerExtras-$version-x64.zip"
           Compress-Archive -Path build\x64\Release\ExplorerExtras.exe, README.md -DestinationPath $name
           "PACKAGE=$name" | Out-File -FilePath $env:GITHUB_ENV -Append
+          # A bare executable too, for people who would rather not unzip.
+          $exe = "ExplorerExtras-$version-x64.exe"
+          Copy-Item build\x64\Release\ExplorerExtras.exe $exe
+          "EXE=$exe" | Out-File -FilePath $env:GITHUB_ENV -Append
           # Not in the zip - nobody running the app needs it - but beside it on
           # the release, because it is the only thing that turns the offsets in
           # a hang report from this exact build back into function names.
@@ -56,4 +60,4 @@ jobs:
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create $env:GITHUB_REF_NAME $env:PACKAGE $env:SYMBOLS --generate-notes --title $env:GITHUB_REF_NAME
+        run: gh release create $env:GITHUB_REF_NAME $env:PACKAGE $env:EXE $env:SYMBOLS --generate-notes --title $env:GITHUB_REF_NAME
