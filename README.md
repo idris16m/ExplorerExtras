@@ -3,7 +3,7 @@
 > QTTabBar-style conveniences for File Explorer — subfolder hover tips, file previews, media playback, tab hover, address-bar crumbs, navigation-pane tips, recent folders — built the native way: an ordinary user-level process, nothing injected into `explorer.exe`.
 
 <p align="center">
-  <img src="docs/demo.gif" alt="Explorer Extras demo" width="820">
+  <img src="docs/subfolder-tip.png" alt="Explorer Extras — subfolder hover tip" width="820">
 </p>
 
 <p align="center">
