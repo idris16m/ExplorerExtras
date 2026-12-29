@@ -1,6 +1,7 @@
 #include "PreviewWindow.h"
 
 #include <dwmapi.h>
+#include <objidl.h>  // gdiplus.h is written against IStream
 #include <shlwapi.h>
 #include <windowsx.h>
 
@@ -9,8 +10,17 @@
 #include <cstdio>
 #include <cstdlib>
 
+// The project builds with NOMINMAX, and gdiplus.h uses min and max unqualified.
+namespace Gdiplus {
+using std::max;
+using std::min;
+}  // namespace Gdiplus
+
+#include <gdiplus.h>
+
 #include "../core/Logging.h"
 #include "../core/ShellItems.h"
+#include "Motion.h"
 
 namespace ee {
 namespace {
@@ -35,6 +45,44 @@ bool EnsureMediaHostClass(HINSTANCE instance) {
 constexpr UINT_PTR kMediaTimerId = 1;
 constexpr UINT kMediaTickMs = 200;
 constexpr UINT_PTR kAnimationTimerId = 2;
+constexpr UINT_PTR kOpenAnimTimerId = 3;
+constexpr UINT kOpenAnimFrameMs = 15;
+constexpr float kOpenAnimMs = 150.0f;   // entrance slide and fade, start to finish
+constexpr int kOpenSlideDip = 8;        // how far the frame travels in
+constexpr int kWindowRadiusDip = 8;     // matches the Windows 11 flyout corner
+constexpr int kImageRadiusDip = 6;      // rounded corners on the picture itself
+
+ULONG_PTR g_gdiplus_token = 0;
+bool EnsureGdiplus() {
+    if (g_gdiplus_token) return true;
+    Gdiplus::GdiplusStartupInput input;
+    return Gdiplus::GdiplusStartup(&g_gdiplus_token, &input, nullptr) == Gdiplus::Ok &&
+           g_gdiplus_token != 0;
+}
+
+Gdiplus::Color GdiColor(COLORREF colour, BYTE alpha = 255) {
+    return Gdiplus::Color(alpha, GetRValue(colour), GetGValue(colour), GetBValue(colour));
+}
+
+Gdiplus::GraphicsPath* RoundRectPath(const Gdiplus::RectF& r, float radius) {
+    const float rx = std::min(radius, r.Width / 2.0f);
+    const float ry = std::min(radius, r.Height / 2.0f);
+    const float d = rx * 2.0f;
+    const float dy = ry * 2.0f;
+    auto* path = new Gdiplus::GraphicsPath();
+    path->StartFigure();
+    path->AddArc(r.X, r.Y, d, dy, 180.0f, 90.0f);
+    path->AddArc(r.GetRight() - d, r.Y, d, dy, 270.0f, 90.0f);
+    path->AddArc(r.GetRight() - d, r.GetBottom() - dy, d, dy, 0.0f, 90.0f);
+    path->AddArc(r.X, r.GetBottom() - dy, d, dy, 90.0f, 90.0f);
+    path->CloseFigure();
+    return path;
+}
+
+Gdiplus::Color AccentColour(bool dark) {
+    const COLORREF accent = dark ? RGB(118, 185, 255) : RGB(0, 103, 192);
+    return GdiColor(accent);
+}
 
 // The longest side an animation is drawn at. The same figure the thumbnails
 // use, so a GIF preview is the size of the picture it replaces.
@@ -112,7 +160,10 @@ void PreviewWindow::Hide() {
     if (window_) {
         KillTimer(window_, kMediaTimerId);
         KillTimer(window_, kAnimationTimerId);
+        KillTimer(window_, kOpenAnimTimerId);
     }
+    animating_ = false;
+    layered_ = false;
     animation_.Close();
     frame_ = 0;
     // Unload, not Close: the handler object is kept alive between previews so
@@ -238,7 +289,7 @@ RECT PreviewWindow::FooterRect() const {
 }
 
 bool PreviewWindow::CreateFrame(HINSTANCE instance, const std::wstring& path, SIZE content,
-                                const RECT& avoid, int controls_dip) {
+                                const RECT& avoid, int controls_dip, bool animate) {
     if (!EnsureClassRegistered(instance)) return false;
 
     caption_ = PathFindFileNameW(path.c_str());
@@ -298,8 +349,51 @@ bool PreviewWindow::CreateFrame(HINSTANCE instance, const std::wstring& path, SI
 
     const POINT at = PlaceBeside(avoid, width, height);
     SetWindowPos(window_, HWND_TOPMOST, at.x, at.y, width, height, SWP_NOACTIVATE);
+
+    anim_final_ = RECT{at.x, at.y, at.x + width, at.y + height};
+    // A layered frame is only painted after its fade has been armed, so the
+    // very first thing on screen is the first animation step, never a flash
+    // of the finished window.
+    if (animate && AnimationsEnabled()) {
+        const LONG_PTR style = GetWindowLongPtrW(window_, GWL_EXSTYLE);
+        SetWindowLongPtrW(window_, GWL_EXSTYLE, style | WS_EX_LAYERED);
+        layered_ = true;
+        SetLayeredWindowAttributes(window_, 0, 0, LWA_ALPHA);
+        anim_offset_ = POINT{width + Scale(8, dpi_), 0};
+        SetWindowPos(window_, HWND_TOPMOST, at.x + anim_offset_.x, at.y, 0, 0,
+                     SWP_NOSIZE | SWP_NOACTIVATE);
+    }
     ShowWindow(window_, SW_SHOWNOACTIVATE);
+    if (layered_) {
+        animating_ = true;
+        anim_start_ = 0;
+        SetTimer(window_, kOpenAnimTimerId, kOpenAnimFrameMs, nullptr);
+    }
     return true;
+}
+
+void PreviewWindow::AdvanceOpenAnimation() {
+    if (!animating_ || !window_) return;
+    const ULONGLONG now = GetTickCount64();
+    if (anim_start_ == 0) anim_start_ = now;
+    const float t = std::clamp(static_cast<float>(now - anim_start_) / kOpenAnimMs, 0.0f, 1.0f);
+    const float eased = EaseOutCubic(t);
+    const int alpha = static_cast<int>(std::lround(255.0f * eased));
+    const int dx = static_cast<int>(std::lround(anim_offset_.x * (1.0f - eased)));
+    SetLayeredWindowAttributes(window_, 0, static_cast<BYTE>(alpha), LWA_ALPHA);
+    SetWindowPos(window_, HWND_TOPMOST, anim_final_.left + dx, anim_final_.top, 0, 0,
+                 SWP_NOSIZE | SWP_NOACTIVATE);
+    if (t >= 1.0f) FinishOpenAnimation();
+}
+
+void PreviewWindow::FinishOpenAnimation() {
+    if (!animating_) return;
+    animating_ = false;
+    if (!window_) return;
+    KillTimer(window_, kOpenAnimTimerId);
+    if (layered_) SetLayeredWindowAttributes(window_, 0, 255, LWA_ALPHA);
+    SetWindowPos(window_, HWND_TOPMOST, anim_final_.left, anim_final_.top, 0, 0,
+                 SWP_NOSIZE | SWP_NOACTIVATE);
 }
 
 POINT PreviewWindow::PlaceBeside(const RECT& avoid, int width, int height) const {
@@ -330,7 +424,7 @@ bool PreviewWindow::Show(HINSTANCE instance, HBITMAP bitmap, const std::wstring&
         return false;
     }
 
-    if (!CreateFrame(instance, path, SIZE{info.bmWidth, info.bmHeight}, avoid, 0)) {
+    if (!CreateFrame(instance, path, SIZE{info.bmWidth, info.bmHeight}, avoid, 0, true)) {
         DeleteObject(bitmap);
         Hide();
         return false;
@@ -357,7 +451,7 @@ bool PreviewWindow::ShowAnimation(HINSTANCE instance, const std::wstring& path, 
         content.cy = std::max<LONG>(1, natural.cy * kAnimationEdge / longest);
     }
 
-    if (!CreateFrame(instance, path, content, avoid, 0)) {
+    if (!CreateFrame(instance, path, content, avoid, 0, true)) {
         Hide();
         return false;
     }
@@ -561,33 +655,152 @@ void PreviewWindow::OnPaint() {
 
     RECT client{};
     GetClientRect(window_, &client);
+    const int width = client.right - client.left;
+    const int height = client.bottom - client.top;
 
     const COLORREF background = BackgroundColour();
-    const COLORREF border = dark_ ? RGB(85, 85, 85) : RGB(200, 200, 200);
-    const COLORREF text = dark_ ? RGB(240, 240, 240) : RGB(26, 26, 26);
-    const COLORREF dim = dark_ ? RGB(155, 155, 155) : RGB(110, 110, 110);
-    const COLORREF track = dark_ ? RGB(70, 70, 70) : RGB(214, 214, 214);
-    const COLORREF fill_colour = dark_ ? RGB(96, 165, 250) : RGB(0, 103, 192);
+    const COLORREF border = dark_ ? RGB(70, 70, 72) : RGB(214, 214, 216);
+    const COLORREF text = dark_ ? RGB(243, 243, 243) : RGB(26, 26, 26);
+    const COLORREF dim = dark_ ? RGB(158, 158, 158) : RGB(104, 104, 104);
+    const COLORREF track = dark_ ? RGB(70, 70, 72) : RGB(220, 224, 230);
+    const COLORREF fill_colour = dark_ ? RGB(118, 185, 255) : RGB(0, 103, 192);
+    const COLORREF separator = dark_ ? RGB(58, 58, 60) : RGB(232, 232, 234);
 
     const HBRUSH fill = CreateSolidBrush(background);
     FillRect(dc, &client, fill);
     DeleteObject(fill);
 
-    const HBRUSH frame = CreateSolidBrush(border);
-    FrameRect(dc, &client, frame);
-    DeleteObject(frame);
+    const float dpi_scale = static_cast<float>(dpi_) / 96.0f;
+    const bool gdiplus = EnsureGdiplus();
 
     // In hosted modes the handler or the media engine paints its own surface;
-    // only the chrome belongs to us.
-    if (!hosting_ && bitmap_) {
-        const HDC memory = CreateCompatibleDC(dc);
-        const HGDIOBJ previous = SelectObject(memory, bitmap_);
-        // Centred: album art is usually narrower than the box, which is sized
-        // for the transport strip rather than for the picture.
+    // only the chrome belongs to us. The picture, when there is one, is drawn
+    // with rounded corners so it sits inside the frame like a card.
+    if (!hosting_ && bitmap_ && width > 0 && height > 0) {
         const int x = pad_ + std::max<LONG>(0, (content_.cx - bitmap_size_.cx) / 2);
-        BitBlt(dc, x, pad_, bitmap_size_.cx, bitmap_size_.cy, memory, 0, 0, SRCCOPY);
-        SelectObject(memory, previous);
-        DeleteDC(memory);
+        if (gdiplus) {
+            Gdiplus::Graphics graphics(dc);
+            graphics.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHalf);
+            Gdiplus::Bitmap picture(bitmap_, nullptr);
+            if (Gdiplus::GraphicsPath* clip = RoundRectPath(
+                    Gdiplus::RectF(static_cast<float>(x), static_cast<float>(pad_),
+                                   static_cast<float>(bitmap_size_.cx), static_cast<float>(bitmap_size_.cy)),
+                    static_cast<float>(Scale(kImageRadiusDip, dpi_)))) {
+                graphics.SetClip(clip);
+                graphics.DrawImage(&picture, x, pad_, bitmap_size_.cx, bitmap_size_.cy);
+                graphics.ResetClip();
+                delete clip;
+            }
+        } else {
+            const HDC memory = CreateCompatibleDC(dc);
+            const HGDIOBJ previous = SelectObject(memory, bitmap_);
+            // Centred: album art is usually narrower than the box, which is sized
+            // for the transport strip rather than for the picture.
+            BitBlt(dc, x, pad_, bitmap_size_.cx, bitmap_size_.cy, memory, 0, 0, SRCCOPY);
+            SelectObject(memory, previous);
+            DeleteDC(memory);
+        }
+    }
+
+    if (gdiplus && width > 0 && height > 0) {
+        Gdiplus::Graphics graphics(dc);
+        graphics.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+        graphics.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHalf);
+
+        // The frame: rounded, following the DWM corners rather than a square
+        // line that gets clipped away at them.
+        if (Gdiplus::GraphicsPath* frame = RoundRectPath(
+                Gdiplus::RectF(0.5f, 0.5f, static_cast<float>(width) - 1.0f, static_cast<float>(height) - 1.0f),
+                static_cast<float>(Scale(kWindowRadiusDip, dpi_)))) {
+            Gdiplus::Pen pen(GdiColor(border), 1.0f);
+            graphics.DrawPath(&pen, frame);
+            delete frame;
+        }
+
+        // Hairline between the picture and the footer.
+        if (!caption_.empty() || !detail_.empty()) {
+            const RECT footer = FooterRect();
+            const float y = static_cast<float>(footer.top) - 0.5f + static_cast<float>(Scale(4, dpi_)) * 0.0f;
+            Gdiplus::Pen line(GdiColor(separator), 1.0f);
+            const float inset = static_cast<float>(pad_);
+            graphics.DrawLine(&line, inset, y, static_cast<float>(width) - inset, y);
+        }
+
+        if (media_mode_) {
+            double position = 0, duration = 0;
+            media_.GetTimes(&position, &duration);
+            const bool known = std::isfinite(duration) && duration > 0;
+            const bool paused = media_.IsPaused();
+
+            const RECT controls = ControlsRect();
+            const RECT button = PlayButtonRect();
+            const RECT bar_area = ProgressBarRect();
+
+            // Play / pause glyph, drawn rather than glyphed so it needs no font.
+            {
+                const float cx = (button.left + button.right) / 2.0f;
+                const float cy = (button.top + button.bottom) / 2.0f;
+                const float glyph = 10.0f * dpi_scale;
+                Gdiplus::SolidBrush ink(GdiColor(text));
+                if (paused) {
+                    const float r = glyph * 0.60f;
+                    const Gdiplus::PointF triangle[3] = {
+                        Gdiplus::PointF(cx - r * 0.72f, cy - r),
+                        Gdiplus::PointF(cx + r, cy),
+                        Gdiplus::PointF(cx - r * 0.72f, cy + r),
+                    };
+                    graphics.FillPolygon(&ink, triangle, 3);
+                    Gdiplus::Pen round_join(GdiColor(text), 1.5f * dpi_scale);
+                    round_join.SetLineJoin(Gdiplus::LineJoinRound);
+                    graphics.DrawPolygon(&round_join, triangle, 3);
+                } else {
+                    const float bar_w = 3.4f * dpi_scale;
+                    const float bar_h = glyph;
+                    const float gap = 2.4f * dpi_scale;
+                    for (int side = -1; side <= 1; side += 2) {
+                        const float left = side < 0 ? cx - gap / 2.0f - bar_w : cx + gap / 2.0f;
+                        const Gdiplus::RectF bar(left, cy - bar_h / 2.0f, bar_w, bar_h);
+                        if (Gdiplus::GraphicsPath* pill = RoundRectPath(bar, bar_w / 2.0f)) {
+                            graphics.FillPath(&ink, pill);
+                            delete pill;
+                        }
+                    }
+                }
+            }
+
+            // Progress: a rounded track, a rounded fill and a small knob at the
+            // playhead so it reads as a control, not just a rule.
+            const float bar_height = std::max(3.0f * dpi_scale, 4.0f * dpi_scale);
+            const float cy = (controls.top + controls.bottom) / 2.0f;
+            if (bar_area.right > bar_area.left) {
+                const Gdiplus::RectF bar(static_cast<float>(bar_area.left), cy - bar_height / 2.0f,
+                                         static_cast<float>(bar_area.right - bar_area.left), bar_height);
+                if (Gdiplus::GraphicsPath* path = RoundRectPath(bar, bar_height / 2.0f)) {
+                    Gdiplus::SolidBrush track_brush(GdiColor(track));
+                    graphics.FillPath(&track_brush, path);
+                    delete path;
+                }
+
+                const double fraction =
+                    known ? std::clamp(position / duration, 0.0, 1.0) : 0.0;
+                const float filled = static_cast<float>((bar_area.right - bar_area.left) * fraction);
+                if (filled > 0.5f) {
+                    const Gdiplus::RectF done(bar.X, bar.Y, std::max(filled, bar_height), bar_height);
+                    const float radius = std::min(done.Width, done.Height) / 2.0f;
+                    if (Gdiplus::GraphicsPath* path = RoundRectPath(done, radius)) {
+                        Gdiplus::SolidBrush done_brush(GdiColor(fill_colour));
+                        graphics.FillPath(&done_brush, path);
+                        delete path;
+                    }
+                    if (known) {
+                        const float knob = 5.0f * dpi_scale;
+                        const Gdiplus::RectF dot(bar.X + filled - knob, cy - knob, knob * 2.0f, knob * 2.0f);
+                        Gdiplus::SolidBrush knob_brush(GdiColor(fill_colour));
+                        graphics.FillEllipse(&knob_brush, dot);
+                    }
+                }
+            }
+        }
     }
 
     SetBkMode(dc, TRANSPARENT);
@@ -606,35 +819,8 @@ void PreviewWindow::OnPaint() {
         media_.GetTimes(&position, &duration);
         const bool known = std::isfinite(duration) && duration > 0;
 
-        const bool paused = media_.IsPaused();
         const RECT controls = ControlsRect();
         const RECT button = PlayButtonRect();
-        const RECT bar_area = ProgressBarRect();
-
-        // Play / pause glyph, drawn rather than glyphed so it needs no font.
-        {
-            const int cx = (button.left + button.right) / 2;
-            const int cy = (button.top + button.bottom) / 2;
-            const int glyph = Scale(9, dpi_);
-            const HBRUSH glyph_brush = CreateSolidBrush(text);
-            if (paused) {
-                const POINT triangle[3] = {{cx - glyph / 3, cy - glyph / 2},
-                                           {cx + glyph / 2, cy},
-                                           {cx - glyph / 3, cy + glyph / 2}};
-                const HGDIOBJ old_brush = SelectObject(dc, glyph_brush);
-                const HGDIOBJ old_pen = SelectObject(dc, GetStockObject(NULL_PEN));
-                Polygon(dc, triangle, 3);
-                SelectObject(dc, old_pen);
-                SelectObject(dc, old_brush);
-            } else {
-                const int bar_w = std::max(2, Scale(3, dpi_));
-                RECT left_bar{cx - glyph / 2, cy - glyph / 2, cx - glyph / 2 + bar_w, cy + glyph / 2};
-                RECT right_bar{cx + glyph / 2 - bar_w, cy - glyph / 2, cx + glyph / 2, cy + glyph / 2};
-                FillRect(dc, &left_bar, glyph_brush);
-                FillRect(dc, &right_bar, glyph_brush);
-            }
-            DeleteObject(glyph_brush);
-        }
 
         const HGDIOBJ previous_font = SelectObject(dc, small_font_);
         SetTextColor(dc, dim);
@@ -651,30 +837,10 @@ void PreviewWindow::OnPaint() {
         DrawTextW(dc, remaining.c_str(), -1, &right_text,
                   DT_SINGLELINE | DT_VCENTER | DT_RIGHT | DT_NOPREFIX);
         SelectObject(dc, previous_font);
-
-        const int bar_height = std::max(2, Scale(4, dpi_));
-        const int centre = (controls.top + controls.bottom) / 2;
-        if (bar_area.right > bar_area.left) {
-            RECT bar{bar_area.left, centre - bar_height / 2, bar_area.right,
-                     centre - bar_height / 2 + bar_height};
-            const HBRUSH track_brush = CreateSolidBrush(track);
-            FillRect(dc, &bar, track_brush);
-            DeleteObject(track_brush);
-
-            if (known) {
-                const double fraction = std::clamp(position / duration, 0.0, 1.0);
-                RECT done = bar;
-                done.right = bar.left + static_cast<int>((bar.right - bar.left) * fraction);
-                if (done.right > done.left) {
-                    const HBRUSH done_brush = CreateSolidBrush(fill_colour);
-                    FillRect(dc, &done, done_brush);
-                    DeleteObject(done_brush);
-                }
-            }
-        }
     }
 
-    // Footer: name on top, facts beneath.
+    // Footer: name on top, facts beneath. The footer background differs from
+    // the picture area on dark so the two lines read as a caption band.
     const RECT footer = FooterRect();
     if (!caption_.empty()) {
         const HGDIOBJ previous_font = SelectObject(dc, font_);
@@ -762,6 +928,10 @@ LRESULT CALLBACK PreviewWindow::WndProc(HWND window, UINT message, WPARAM wparam
             return 0;
 
         case WM_TIMER:
+            if (wparam == kOpenAnimTimerId) {
+                self->AdvanceOpenAnimation();
+                return 0;
+            }
             if (wparam == kMediaTimerId && self->media_mode_) {
                 // Only the transport strip changes; leave the video alone.
                 const RECT controls = self->ControlsRect();

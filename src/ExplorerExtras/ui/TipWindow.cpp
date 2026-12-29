@@ -2,14 +2,25 @@
 
 #include <commctrl.h>
 #include <dwmapi.h>
+#include <objidl.h>  // gdiplus.h is written against IStream
 #include <shlwapi.h>
 #include <windowsx.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstdlib>
 #include <string>
 
+// The project builds with NOMINMAX, and gdiplus.h uses min and max unqualified.
+namespace Gdiplus {
+using std::max;
+using std::min;
+}  // namespace Gdiplus
+
+#include <gdiplus.h>
+
 #include "../core/Logging.h"
+#include "Motion.h"
 #include "TipDropTarget.h"
 
 namespace ee {
@@ -23,6 +34,14 @@ constexpr UINT_PTR kSpringTimerId = 2;
 // more often than a pointer does, and opening a level under a drag by accident
 // puts a window between the user and where they were aiming.
 constexpr UINT kSpringDelayMs = 550;
+constexpr UINT_PTR kAnimTimerId = 3;
+constexpr UINT kAnimFrameMs = 15;
+constexpr float kAnimMs = 140.0f;       // opening slide and fade, start to finish
+constexpr int kAnimSlideDip = 7;        // how far the tip travels in
+constexpr int kRowInsetDip = 4;         // row highlight inset from the window edge
+constexpr int kRowRadiusDip = 5;        // row highlight corner radius
+constexpr int kWindowRadiusDip = 8;     // matches the Windows 11 flyout corner
+constexpr int kAccentBarDip = 3;        // marker on the selected row
 constexpr int kMaxRows = 28;
 constexpr int kMinWidthDip = 140;
 constexpr int kMaxWidthDip = 420;
@@ -33,21 +52,52 @@ int Scale(int dip, UINT dpi) {
     return MulDiv(dip, static_cast<int>(dpi), 96);
 }
 
+// GDI+ is started once and lives as long as the process; the tip repaints on
+// every pointer move and should not pay for a start-up each time.
+ULONG_PTR g_gdiplus_token = 0;
+bool EnsureGdiplus() {
+    if (g_gdiplus_token) return true;
+    Gdiplus::GdiplusStartupInput input;
+    return Gdiplus::GdiplusStartup(&g_gdiplus_token, &input, nullptr) == Gdiplus::Ok &&
+           g_gdiplus_token != 0;
+}
+
+Gdiplus::Color GdiColor(COLORREF colour, BYTE alpha = 255) {
+    return Gdiplus::Color(alpha, GetRValue(colour), GetGValue(colour), GetBValue(colour));
+}
+
+Gdiplus::GraphicsPath* RoundRectPath(const Gdiplus::RectF& r, float radius) {
+    const float radius_x = std::min(radius, r.Width / 2.0f);
+    const float radius_y = std::min(radius, r.Height / 2.0f);
+    const float d = radius_x * 2.0f;
+    const float dy = radius_y * 2.0f;
+    auto* path = new Gdiplus::GraphicsPath();
+    path->StartFigure();
+    path->AddArc(r.X, r.Y, d, dy, 180.0f, 90.0f);
+    path->AddArc(r.GetRight() - d, r.Y, d, dy, 270.0f, 90.0f);
+    path->AddArc(r.GetRight() - d, r.GetBottom() - dy, d, dy, 0.0f, 90.0f);
+    path->AddArc(r.X, r.GetBottom() - dy, d, dy, 90.0f, 90.0f);
+    path->CloseFigure();
+    return path;
+}
+
 struct Palette {
     COLORREF background;
     COLORREF text;
     COLORREF dim;
     COLORREF hover;
     COLORREF border;
+    COLORREF accent;
+    COLORREF drop;
 };
 
 Palette PaletteFor(bool dark) {
     if (dark) {
-        return {RGB(43, 43, 43), RGB(240, 240, 240), RGB(160, 160, 160), RGB(69, 69, 69),
-                RGB(85, 85, 85)};
+        return {RGB(41, 41, 41), RGB(243, 243, 243), RGB(158, 158, 158), RGB(58, 58, 60),
+                RGB(72, 72, 74), RGB(120, 180, 255), RGB(48, 74, 106)};
     }
-    return {RGB(249, 249, 249), RGB(26, 26, 26), RGB(110, 110, 110), RGB(233, 233, 233),
-            RGB(200, 200, 200)};
+    return {RGB(250, 250, 250), RGB(26, 26, 26), RGB(104, 104, 104), RGB(232, 236, 242),
+            RGB(219, 219, 221), RGB(0, 103, 192), RGB(214, 230, 247)};
 }
 
 }  // namespace
@@ -102,7 +152,9 @@ SIZE TipWindow::Measure(const RECT& work_area) {
 
     TEXTMETRICW tm{};
     GetTextMetricsW(dc, &tm);
-    row_height_ = std::max<int>(Scale(icon_size_, dpi_) + Scale(6, dpi_), tm.tmHeight + Scale(8, dpi_));
+    // A little more air than a plain menu row: the hover pill needs room
+    // around the icon and the text or it reads as a full-bleed band again.
+    row_height_ = std::max<int>(Scale(icon_size_, dpi_) + Scale(8, dpi_), tm.tmHeight + Scale(10, dpi_));
 
     int widest = 0;
     int widest_count = 0;
@@ -157,7 +209,7 @@ bool TipWindow::Create(HINSTANCE instance, std::vector<ShellEntry> entries, bool
 
     dpi_ = GetDpiForWindow(window_);
     icon_size_ = 16;
-    pad_ = Scale(8, dpi_);
+    pad_ = Scale(10, dpi_);
     text_left_ = Scale(32, dpi_);
     chevron_ = Scale(16, dpi_);
     BuildFont();
@@ -182,6 +234,7 @@ bool TipWindow::Create(HINSTANCE instance, std::vector<ShellEntry> entries, bool
     SetWindowPos(window_, HWND_TOPMOST, origin.x, origin.y, size.cx, size.cy, SWP_NOACTIVATE);
     ShowWindow(window_, SW_SHOWNOACTIVATE);
     footprint_ = RECT{origin.x, origin.y, origin.x + size.cx, origin.y + size.cy};
+    StartOpenAnimation();
 
     // A list of folders is a list of places things go, so it accepts drops.
     drop_target_ = new TipDropTarget(this);
@@ -364,7 +417,75 @@ POINT TipWindow::Place(SIZE size) const {
     return POINT{x, y};
 }
 
+void TipWindow::StartOpenAnimation() {
+    if (!window_) return;
+    RECT current{};
+    GetWindowRect(window_, &current);
+    anim_final_ = current;
+
+    // Animation effects switched off in Windows: the tip is simply there.
+    if (!AnimationsEnabled()) return;
+
+    // Layered so it can fade; the window has no children, so nothing inside it
+    // is left out of the blend.
+    const LONG_PTR ex_style = GetWindowLongPtrW(window_, GWL_EXSTYLE);
+    if ((ex_style & WS_EX_LAYERED) == 0) {
+        SetWindowLongPtrW(window_, GWL_EXSTYLE, ex_style | WS_EX_LAYERED);
+        layered_ = true;
+    }
+
+    // Start a few pixels towards the row it hangs off, so it looks like it
+    // unfolds from there: from the left when it opens to the right of the row,
+    // from above when it drops below a tab.
+    const int slide = Scale(kAnimSlideDip, dpi_);
+    int dx = 0;
+    int dy = 0;
+    if (placement_ == TipPlacement::Below) {
+        dy = current.top >= anchor_.bottom ? -slide : slide;
+    } else {
+        dx = current.left >= anchor_.right ? -slide : slide;
+    }
+    anim_offset_ = POINT{dx, dy};
+    anim_start_ = 0;
+    animating_ = true;
+
+    SetLayeredWindowAttributes(window_, 0, 0, LWA_ALPHA);
+    SetWindowPos(window_, HWND_TOPMOST, current.left + dx, current.top + dy, 0, 0,
+                 SWP_NOSIZE | SWP_NOACTIVATE);
+    SetTimer(window_, kAnimTimerId, kAnimFrameMs, nullptr);
+}
+
+void TipWindow::AdvanceOpenAnimation() {
+    if (!animating_ || !window_) return;
+    const ULONGLONG now = GetTickCount64();
+    if (anim_start_ == 0) anim_start_ = now;
+    const float elapsed = static_cast<float>(now - anim_start_);
+    const float t = std::clamp(elapsed / kAnimMs, 0.0f, 1.0f);
+    const float eased = EaseOutCubic(t);
+    const int alpha = static_cast<int>(std::lround(255.0f * eased));
+    const int dx = static_cast<int>(std::lround(anim_offset_.x * (1.0f - eased)));
+    const int dy = static_cast<int>(std::lround(anim_offset_.y * (1.0f - eased)));
+    SetLayeredWindowAttributes(window_, 0, static_cast<BYTE>(alpha), LWA_ALPHA);
+    SetWindowPos(window_, HWND_TOPMOST, anim_final_.left + dx, anim_final_.top + dy, 0, 0,
+                 SWP_NOSIZE | SWP_NOACTIVATE);
+    if (t >= 1.0f) FinishOpenAnimation();
+}
+
+void TipWindow::FinishOpenAnimation() {
+    if (!animating_) return;
+    animating_ = false;
+    if (!window_) return;
+    KillTimer(window_, kAnimTimerId);
+    if (layered_) SetLayeredWindowAttributes(window_, 0, 255, LWA_ALPHA);
+    SetWindowPos(window_, HWND_TOPMOST, anim_final_.left, anim_final_.top, 0, 0,
+                 SWP_NOSIZE | SWP_NOACTIVATE);
+}
+
 void TipWindow::Relayout() {
+    // Typing into the filter while the tip is still sliding in: land it first,
+    // so the new size is measured from its real place.
+    FinishOpenAnimation();
+
     // The truncation notice belongs to the unfiltered list; once a filter is
     // on, the tail it refers to has been searched too.
     const int listed = static_cast<int>(rows_.size()) + ((truncated_ && filter_.empty()) ? 1 : 0);
@@ -474,10 +595,16 @@ void TipWindow::OnPaint() {
 
     RECT client{};
     GetClientRect(window_, &client);
+    const int width = client.right - client.left;
+    const int height = client.bottom - client.top;
+    if (width <= 0 || height <= 0) {
+        EndPaint(window_, &ps);
+        return;
+    }
 
     // Double buffered: these rows repaint on every pointer move.
     const HDC memory = CreateCompatibleDC(dc);
-    const HBITMAP bitmap = CreateCompatibleBitmap(dc, client.right, client.bottom);
+    const HBITMAP bitmap = CreateCompatibleBitmap(dc, width, height);
     const HGDIOBJ old_bitmap = SelectObject(memory, bitmap);
 
     const Palette palette = PaletteFor(dark_);
@@ -486,17 +613,144 @@ void TipWindow::OnPaint() {
     FillRect(memory, &client, background);
     DeleteObject(background);
 
-    const HBRUSH border = CreateSolidBrush(palette.border);
-    FrameRect(memory, &client, border);
-    DeleteObject(border);
+    const float dpi_scale = static_cast<float>(dpi_) / 96.0f;
+    const float window_radius = static_cast<float>(Scale(kWindowRadiusDip, dpi_));
+    const float row_radius = static_cast<float>(Scale(kRowRadiusDip, dpi_));
+    const int row_inset = Scale(kRowInsetDip, dpi_);
+    const int bar_width = std::max(2, Scale(kAccentBarDip, dpi_));
+    const int listed = static_cast<int>(rows_.size());
+
+    // Everything that is a shape rather than a glyph is drawn with GDI+ so
+    // the pills, chevrons and thumb are anti-aliased. Text follows below in
+    // GDI, which keeps ClearType.
+    if (EnsureGdiplus()) {
+        Gdiplus::Graphics graphics(memory);
+        graphics.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+        graphics.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHalf);
+
+        // The window outline: rounded, so the frame follows the DWM corners
+        // instead of poking out past them.
+        Gdiplus::GraphicsPath* frame =
+            RoundRectPath(Gdiplus::RectF(0.5f, 0.5f, static_cast<float>(width) - 1.0f,
+                                         static_cast<float>(height) - 1.0f),
+                          window_radius);
+        {
+            Gdiplus::Pen pen(GdiColor(palette.border), 1.0f);
+            graphics.DrawPath(&pen, frame);
+        }
+        if (dropping_) {
+            // A drag is over the tip. The row highlight says which folder
+            // would take it; this says the tip itself would catch the drop.
+            Gdiplus::GraphicsPath* inner = RoundRectPath(
+                Gdiplus::RectF(1.5f, 1.5f, static_cast<float>(width) - 3.0f,
+                               static_cast<float>(height) - 3.0f),
+                std::max(1.0f, window_radius - 1.0f));
+            Gdiplus::Pen accent_pen(GdiColor(palette.accent), 2.0f);
+            graphics.DrawPath(&accent_pen, inner);
+            delete inner;
+        }
+
+        for (int slot = 0; slot < visible_rows_; ++slot) {
+            const int position = scroll_ + slot;
+            const int index = EntryAt(position);
+            if (index < 0) continue;
+
+            const bool hot = index == hover_;
+            const bool drop = dropping_ && index == drop_row_;
+            const float row_top = static_cast<float>(1 + slot * row_height_);
+
+            if (hot || drop) {
+                const Gdiplus::RectF pill(
+                    static_cast<float>(row_inset), row_top + 1.0f,
+                    static_cast<float>(width - row_inset * 2),
+                    static_cast<float>(row_height_ - 2));
+                if (Gdiplus::GraphicsPath* path = RoundRectPath(pill, row_radius)) {
+                    Gdiplus::SolidBrush fill(GdiColor(drop ? palette.drop : palette.hover));
+                    graphics.FillPath(&fill, path);
+                    if (drop) {
+                        Gdiplus::Pen outline(GdiColor(palette.accent), 1.0f);
+                        graphics.DrawPath(&outline, path);
+                    }
+                    delete path;
+                }
+                if (hot && !drop) {
+                    // A slim accent bar marks the row the pointer or the
+                    // keyboard is on, in the accent colour Windows itself uses.
+                    const float bar_inset_y = static_cast<float>(Scale(6, dpi_));
+                    const Gdiplus::RectF bar(
+                        static_cast<float>(row_inset) + 1.5f * dpi_scale,
+                        row_top + 1.0f + bar_inset_y,
+                        static_cast<float>(bar_width),
+                        static_cast<float>(row_height_) - 2.0f - bar_inset_y * 2.0f);
+                    if (Gdiplus::GraphicsPath* bar_path = RoundRectPath(bar, bar.Width / 2.0f)) {
+                        Gdiplus::SolidBrush bar_brush(GdiColor(palette.accent));
+                        graphics.FillPath(&bar_brush, bar_path);
+                        delete bar_path;
+                    }
+                }
+            }
+
+            const ShellEntry& entry = entries_[index];
+            if (entry.is_folder && entry.has_children) {
+                // A small chevron, drawn rather than glyphed so it needs no
+                // font. Round caps and joins keep it clean at 100% scaling.
+                const float cx = static_cast<float>(width - pad_ - chevron_ / 2) - 1.0f * dpi_scale;
+                const float cy = row_top + static_cast<float>(row_height_) / 2.0f;
+                const float arm_x = 1.6f * dpi_scale;
+                const float arm_y = 3.4f * dpi_scale;
+                const Gdiplus::PointF points[3] = {
+                    Gdiplus::PointF(cx - arm_x, cy - arm_y),
+                    Gdiplus::PointF(cx + arm_x, cy),
+                    Gdiplus::PointF(cx - arm_x, cy + arm_y),
+                };
+                const bool lit = hot || drop;
+                Gdiplus::Pen pen(GdiColor(lit ? palette.accent : palette.dim),
+                                 std::max(1.0f, 1.35f * dpi_scale));
+                pen.SetLineJoin(Gdiplus::LineJoinRound);
+                pen.SetStartCap(Gdiplus::LineCapRound);
+                pen.SetEndCap(Gdiplus::LineCapRound);
+                graphics.DrawLines(&pen, points, 3);
+            }
+        }
+
+        // A slim scroll thumb whenever the list is longer than the tip, so it
+        // is clear more is waiting below the fold.
+        if (listed > visible_rows_ && visible_rows_ > 0) {
+            const float track_top = 1.0f + 3.0f * dpi_scale;
+            const float track_bottom =
+                1.0f + static_cast<float>(visible_rows_ * row_height_) - 3.0f * dpi_scale;
+            const float track_height = std::max(1.0f, track_bottom - track_top);
+            const float thumb_height = std::max(
+                22.0f * dpi_scale, track_height * static_cast<float>(visible_rows_) / static_cast<float>(listed));
+            const float max_scroll = static_cast<float>(std::max(1, listed - visible_rows_));
+            const float offset = std::clamp(static_cast<float>(scroll_) / max_scroll, 0.0f, 1.0f);
+            const float thumb_y = track_top + (track_height - thumb_height) * offset;
+            const float thumb_width = std::max(2.0f, 3.0f * dpi_scale);
+            const Gdiplus::RectF thumb(static_cast<float>(width) - 4.0f * dpi_scale - thumb_width,
+                                       thumb_y, thumb_width, thumb_height);
+            if (Gdiplus::GraphicsPath* thumb_path = RoundRectPath(thumb, thumb_width / 2.0f)) {
+                Gdiplus::SolidBrush thumb_brush(GdiColor(palette.dim, 150));
+                graphics.FillPath(&thumb_brush, thumb_path);
+                delete thumb_path;
+            }
+        }
+
+        if (footer_height_ > 0) {
+            // Hairline between the list and the filter strip.
+            const float y = static_cast<float>(height - footer_height_ - 1) + 0.5f;
+            Gdiplus::Pen separator(GdiColor(palette.border), 1.0f);
+            graphics.DrawLine(&separator, 1.0f, y, static_cast<float>(width) - 1.0f, y);
+        }
+
+        delete frame;
+    }
 
     const HGDIOBJ old_font = SelectObject(memory, font_);
     SetBkMode(memory, TRANSPARENT);
 
-    const int listed = static_cast<int>(rows_.size());
     for (int slot = 0; slot < visible_rows_; ++slot) {
         const int position = scroll_ + slot;
-        RECT row{1, 1 + slot * row_height_, client.right - 1, 1 + (slot + 1) * row_height_};
+        RECT row{1, 1 + slot * row_height_, width - 1, 1 + (slot + 1) * row_height_};
 
         const int index = EntryAt(position);
         if (index < 0) {
@@ -523,12 +777,6 @@ void TipWindow::OnPaint() {
             entry.icon_index = entry.parsing_path.empty() ? -1 : IconIndexFor(entry.parsing_path);
         }
 
-        if (index == hover_ || index == drop_row_) {
-            const HBRUSH highlight = CreateSolidBrush(palette.hover);
-            FillRect(memory, &row, highlight);
-            DeleteObject(highlight);
-        }
-
         if (entry.icon_index >= 0) {
             ImageList_Draw(SystemSmallImageList(), entry.icon_index, memory, pad_,
                            row.top + (row_height_ - Scale(icon_size_, dpi_)) / 2, ILD_TRANSPARENT);
@@ -547,65 +795,49 @@ void TipWindow::OnPaint() {
         if (!count.empty()) {
             SetTextColor(memory, palette.dim);
             RECT counts = row;
-            counts.right = client.right - pad_ - chevron_;
+            counts.right = width - pad_ - chevron_;
             counts.left = counts.right - count_column_;
             DrawTextW(memory, count.c_str(), -1, &counts,
                       DT_SINGLELINE | DT_VCENTER | DT_RIGHT | DT_NOPREFIX);
         }
-
-        if (entry.is_folder && entry.has_children) {
-            // A small chevron, drawn rather than glyphed so it needs no font.
-            const HPEN pen = CreatePen(PS_SOLID, std::max(1, Scale(1, dpi_)), palette.dim);
-            const HGDIOBJ old_pen = SelectObject(memory, pen);
-            const int cx = client.right - pad_ - chevron_ / 2;
-            const int cy = (row.top + row.bottom) / 2;
-            const int arm = Scale(3, dpi_);
-            const POINT chevron[3] = {{cx - arm / 2, cy - arm}, {cx + arm / 2, cy}, {cx - arm / 2, cy + arm}};
-            Polyline(memory, chevron, 3);
-            SelectObject(memory, old_pen);
-            DeleteObject(pen);
-        }
-    }
-
-    if (dropping_) {
-        // A drag is over the window. The row highlight says which folder would
-        // take it; this says the window itself is what would catch it, which
-        // matters when the pointer is on a file row or the padding and the drop
-        // would go to the folder being listed.
-        const HBRUSH accent = CreateSolidBrush(palette.text);
-        FrameRect(memory, &client, accent);
-        RECT inner = client;
-        InflateRect(&inner, -1, -1);
-        FrameRect(memory, &inner, accent);
-        DeleteObject(accent);
     }
 
     if (footer_height_ > 0) {
         // The tip never has focus, so nothing else would tell the user why the
         // list just shrank. This says what was typed and how much survived it.
-        RECT footer{1, client.bottom - footer_height_ - 1, client.right - 1, client.bottom - 1};
-        const HBRUSH band = CreateSolidBrush(palette.hover);
-        FillRect(memory, &footer, band);
-        DeleteObject(band);
-
+        RECT footer{1, height - footer_height_ - 1, width - 1, height - 1};
         RECT text = footer;
         text.left += pad_;
-        SetTextColor(memory, palette.text);
-        const std::wstring typed = L"Filter: " + filter_;
-        DrawTextW(memory, typed.c_str(), -1, &text,
-                  DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
-
         RECT tally = footer;
         tally.right -= pad_;
-        SetTextColor(memory, palette.dim);
+
         const std::wstring counts =
             std::to_wstring(rows_.size()) + L" of " + std::to_wstring(entries_.size());
+        SIZE tally_extent{};
+        GetTextExtentPoint32W(memory, counts.c_str(), static_cast<int>(counts.size()), &tally_extent);
+        tally.left = std::max<int>(tally.left, tally.right - tally_extent.cx);
+
+        const std::wstring prefix = L"Filter: ";
+        SIZE prefix_extent{};
+        GetTextExtentPoint32W(memory, prefix.c_str(), static_cast<int>(prefix.size()), &prefix_extent);
+        SetTextColor(memory, palette.accent);
+        DrawTextW(memory, prefix.c_str(), -1, &text,
+                  DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
+
+        RECT typed = text;
+        typed.left += prefix_extent.cx;
+        typed.right = std::max<int>(typed.left, tally.left - pad_ / 2);
+        SetTextColor(memory, palette.text);
+        DrawTextW(memory, filter_.c_str(), -1, &typed,
+                  DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
+
+        SetTextColor(memory, palette.dim);
         DrawTextW(memory, counts.c_str(), -1, &tally,
                   DT_SINGLELINE | DT_VCENTER | DT_RIGHT | DT_NOPREFIX);
     }
 
     SelectObject(memory, old_font);
-    BitBlt(dc, 0, 0, client.right, client.bottom, memory, 0, 0, SRCCOPY);
+    BitBlt(dc, 0, 0, width, height, memory, 0, 0, SRCCOPY);
 
     SelectObject(memory, old_bitmap);
     DeleteObject(bitmap);
@@ -670,6 +902,10 @@ LRESULT CALLBACK TipWindow::WndProc(HWND window, UINT message, WPARAM wparam, LP
             return 0;
 
         case WM_TIMER:
+            if (wparam == kAnimTimerId) {
+                self->AdvanceOpenAnimation();
+                return 0;
+            }
             if (wparam == kSpringTimerId) {
                 KillTimer(window, kSpringTimerId);
                 const int row = self->drop_row_;

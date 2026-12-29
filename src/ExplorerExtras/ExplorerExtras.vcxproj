@@ -140,6 +140,7 @@
     <ClInclude Include="ui\MediaPreview.h" />
     <ClInclude Include="ui\PreviewHandlerHost.h" />
     <ClInclude Include="ui\PreviewWindow.h" />
+    <ClInclude Include="ui\Motion.h" />
     <ClInclude Include="ui\AnimatedImage.h" />
     <ClInclude Include="ui\TipDropTarget.h" />
     <ClInclude Include="ui\TipWindow.h" />

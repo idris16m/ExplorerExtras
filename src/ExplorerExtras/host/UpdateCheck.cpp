@@ -13,8 +13,8 @@ namespace ee {
 namespace {
 
 constexpr wchar_t kApiHost[] = L"api.github.com";
-constexpr wchar_t kLatestPath[] = L"/repos/aryehsilver/ExplorerExtras/releases/latest";
-constexpr wchar_t kReleasePagePrefix[] = L"https://github.com/aryehsilver/ExplorerExtras/releases/tag/";
+constexpr wchar_t kLatestPath[] = L"/repos/idris16m/ExplorerExtras/releases/latest";
+constexpr wchar_t kReleasePagePrefix[] = L"https://github.com/idris16m/ExplorerExtras/releases/tag/";
 
 // GitHub's API refuses a request with no User-Agent.
 constexpr wchar_t kUserAgent[] = L"ExplorerExtras";

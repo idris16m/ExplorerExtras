@@ -4,3 +4,8 @@ build/
 *.aps
 *.VC.db
 *.VC.VC.opendb
+
+# Local scratch
+.tmp-demo/
+.wip/
+ref-frames-preview.png

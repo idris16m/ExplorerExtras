@@ -87,7 +87,12 @@ private:
     void SetActivatable(bool activatable);
     bool CursorInContent() const;
     bool CreateFrame(HINSTANCE instance, const std::wstring& path, SIZE content, const RECT& avoid,
-                     int controls_dip);
+                     int controls_dip, bool animate = false);
+    // Quick slide-and-fade for the plain bitmap and GIF previews. Hosted
+    // previews (media, preview handlers) are left alone: a layered parent can
+    // stop a video surface from presenting, and they paint their own content.
+    void AdvanceOpenAnimation();
+    void FinishOpenAnimation();
     // Where a window of this size should sit next to |avoid|, flipping sides
     // and nudging up when the monitor has no room.
     POINT PlaceBeside(const RECT& avoid, int width, int height) const;
@@ -131,6 +136,12 @@ private:
     int pad_ = 8;
     int footer_height_ = 0;
     int controls_height_ = 0;
+
+    bool animating_ = false;
+    bool layered_ = false;
+    RECT anim_final_{};
+    POINT anim_offset_{};
+    ULONGLONG anim_start_ = 0;
 
     VoidFn on_drag_;
     VoidFn on_context_;

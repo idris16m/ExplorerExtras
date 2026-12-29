@@ -122,6 +122,11 @@ private:
     static LRESULT CALLBACK WndProc(HWND window, UINT message, WPARAM wparam, LPARAM lparam);
 
     void OnPaint();
+    // Slides and fades a new tip in from the row it hangs off. Skipped when
+    // Windows is asked for reduced motion.
+    void StartOpenAnimation();
+    void AdvanceOpenAnimation();
+    void FinishOpenAnimation();
     void OnMouseMove(POINT client_pt);
     void OnWheel(int delta);
     int RowAtClient(POINT client_pt) const;
@@ -162,6 +167,14 @@ private:
     SelfFn on_hover_changed_;
     SelfFn on_dropped_;
     int pending_row_ = -1;
+
+    // Opening animation: |anim_final_| is where the window settles, and
+    // |anim_offset_| is how far from there it starts (at zero alpha).
+    bool animating_ = false;
+    bool layered_ = false;
+    RECT anim_final_{};
+    POINT anim_offset_{};
+    ULONGLONG anim_start_ = 0;
 
     TipDropTarget* drop_target_ = nullptr;
     bool dropping_ = false;
