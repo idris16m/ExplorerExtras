@@ -15,6 +15,9 @@ namespace {
 constexpr wchar_t kApiHost[] = L"api.github.com";
 constexpr wchar_t kLatestPath[] = L"/repos/idris16m/ExplorerExtras/releases/latest";
 constexpr wchar_t kReleasePagePrefix[] = L"https://github.com/idris16m/ExplorerExtras/releases/tag/";
+constexpr wchar_t kDownloadHost[] = L"github.com";
+constexpr wchar_t kDownloadPathPrefix[] =
+    L"/idris16m/ExplorerExtras/releases/download/";
 
 // GitHub's API refuses a request with no User-Agent.
 constexpr wchar_t kUserAgent[] = L"ExplorerExtras";
@@ -193,6 +196,88 @@ void Check(HWND window, UINT message) {
 
 std::wstring ReleasePage(const std::wstring& tag) {
     return kReleasePagePrefix + tag;
+}
+
+std::wstring DownloadReleaseExe(const std::wstring& tag, std::wstring* error) {
+    const auto fail = [error](const std::wstring& reason) {
+        if (error) *error = reason;
+        return std::wstring();
+    };
+    if (error) error->clear();
+
+    const Handle session(WinHttpOpen(kUserAgent, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+                                     WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0));
+    if (!session) return fail(L"Could not start a connection (" + std::to_wstring(GetLastError()) + L").");
+    WinHttpSetTimeouts(session.get(), kTimeoutMs, kTimeoutMs, 2 * kTimeoutMs, 2 * kTimeoutMs);
+
+    const Handle connection(WinHttpConnect(session.get(), kDownloadHost, INTERNET_DEFAULT_HTTPS_PORT, 0));
+    if (!connection) return fail(L"GitHub could not be reached (" + std::to_wstring(GetLastError()) + L").");
+
+    // The release asset redirects to a download host, so redirects must be followed.
+    const std::wstring url_path = std::wstring(kDownloadPathPrefix) + tag +
+                                  L"/ExplorerExtras-" + tag + L"-x64.exe";
+    const Handle request(WinHttpOpenRequest(connection.get(), L"GET", url_path.c_str(), nullptr,
+                                            WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES,
+                                            WINHTTP_FLAG_SECURE));
+    if (!request) return fail(L"Could not ask GitHub for the update (" + std::to_wstring(GetLastError()) + L").");
+    DWORD policy = WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS;
+    WinHttpSetOption(request.get(), WINHTTP_OPTION_REDIRECT_POLICY, &policy, sizeof(policy));
+
+    if (!WinHttpSendRequest(request.get(), kHeaders, static_cast<DWORD>(-1L),
+                            WINHTTP_NO_REQUEST_DATA, 0, 0, 0) ||
+        !WinHttpReceiveResponse(request.get(), nullptr)) {
+        return fail(L"The download could not be started (" + std::to_wstring(GetLastError()) + L").");
+    }
+
+    DWORD status = 0;
+    DWORD size = sizeof(status);
+    if (!WinHttpQueryHeaders(request.get(), WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                             WINHTTP_HEADER_NAME_BY_INDEX, &status, &size,
+                             WINHTTP_NO_HEADER_INDEX)) {
+        return fail(L"The download could not be checked (" + std::to_wstring(GetLastError()) + L").");
+    }
+    if (status != 200) {
+        return fail(L"GitHub answered with error " + std::to_wstring(status) + L".");
+    }
+
+    wchar_t temp_dir[MAX_PATH] = {};
+    const DWORD temp_length = GetTempPathW(MAX_PATH, temp_dir);
+    if (temp_length == 0 || temp_length >= MAX_PATH) {
+        return fail(L"The temporary folder is not available.");
+    }
+    const std::wstring path = std::wstring(temp_dir) + L"ExplorerExtras-" + tag + L"-x64.exe";
+    HANDLE file = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+                              FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) {
+        return fail(L"Could not write the update to the temporary folder (" +
+                    std::to_wstring(GetLastError()) + L").");
+    }
+
+    for (;;) {
+        DWORD available = 0;
+        if (!WinHttpQueryDataAvailable(request.get(), &available)) {
+            CloseHandle(file);
+            DeleteFileW(path.c_str());
+            return fail(L"The download was interrupted (" + std::to_wstring(GetLastError()) + L").");
+        }
+        if (available == 0) break;
+        std::vector<BYTE> chunk(available);
+        DWORD read = 0;
+        if (!WinHttpReadData(request.get(), chunk.data(), available, &read)) {
+            CloseHandle(file);
+            DeleteFileW(path.c_str());
+            return fail(L"The download was interrupted (" + std::to_wstring(GetLastError()) + L").");
+        }
+        if (read == 0) break;
+        DWORD written = 0;
+        if (!WriteFile(file, chunk.data(), read, &written, nullptr) || written != read) {
+            CloseHandle(file);
+            DeleteFileW(path.c_str());
+            return fail(L"Could not save the update (" + std::to_wstring(GetLastError()) + L").");
+        }
+    }
+    CloseHandle(file);
+    return path;
 }
 
 void CheckForUpdateAsync(HWND window, UINT message) {

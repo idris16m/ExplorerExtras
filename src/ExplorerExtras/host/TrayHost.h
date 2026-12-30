@@ -45,6 +45,10 @@ private:
     // Starts or stops the daily check to match the setting.
     void ScheduleUpdateCheck(UINT first_in_ms);
     void OnUpdateAvailable(const std::wstring& tag);
+    // Downloads the newer release and restarts into it.
+    void StartUpdate();
+    void OnUpdateReady(bool ok, const std::wstring& path, const std::wstring& error);
+    void InstallDownloadedUpdate(const std::wstring& downloaded);
     void ShowUpdateNote();
     // On the watchdog's thread, with one of ours stuck.
     void RestartAfterHang(const wchar_t* thread_name);
@@ -70,6 +74,8 @@ private:
 
     // The newer release GitHub last reported, or empty.
     std::wstring update_tag_;
+    // True while an update is being downloaded or swapped in.
+    bool updating_ = false;
     // Whether the balloon up now is that news, so a click on it opens the
     // release rather than doing whatever the last balloon was about.
     bool balloon_is_update_ = false;

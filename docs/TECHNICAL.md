@@ -368,11 +368,15 @@ redraws from the settings rather than from what was clicked.
 ### Updates
 
 A minute after it starts, and once a day after that, the app asks GitHub for
-the latest release. When it is newer than the running copy, a notification says
-so once, and clicking it opens the release's download page. The tray menu then
-offers "Download v…" at the top, and the settings window says the same under
-the switch, until the new version is running. Nothing is downloaded or
-installed.
+the latest release. When it is newer than the running copy, a popup offers to
+install it there and then: the app downloads the release's standalone `.exe`,
+renames the running copy to `.old`, places the new one at the same path, and
+starts it with `--replace <pid>` so it waits for the old process to exit before
+taking the single-instance mutex. The old copy is deleted on the next start.
+Declining the popup leaves a notification and the tray menu's "Install update
+v…", and the settings window says the same under the switch, until the new
+version is running. If the download or the swap fails, it offers to open the
+release page instead.
 
 The repository is public, so this needs no token: it is one anonymous request
 to `api.github.com/repos/idris16m/ExplorerExtras/releases/latest`, compared

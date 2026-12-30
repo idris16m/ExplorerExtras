@@ -6,6 +6,7 @@
 #include <cwchar>
 #include <memory>
 #include <string>
+#include <thread>
 
 #include "../core/DarkMode.h"
 #include "../core/ExplorerSession.h"
@@ -23,6 +24,7 @@ constexpr wchar_t kHostClassName[] = L"ExplorerExtras.Host";
 constexpr wchar_t kAppTitle[] = L"Explorer Extras";
 constexpr UINT kTrayCallbackMessage = WM_APP + 10;
 constexpr UINT kUpdateAvailableMessage = WM_APP + 11;
+constexpr UINT kUpdateReadyMessage = WM_APP + 12;
 constexpr UINT_PTR kDiagnosticsTimerId = 1;
 constexpr UINT_PTR kUpdateTimerId = 2;
 
@@ -42,6 +44,13 @@ constexpr UINT kDiagnosticsDelayMs = 3000;
 constexpr ULONGLONG kRestartQuietMs = 10 * 60 * 1000;
 constexpr UINT kExitStuck = 3;
 
+// What the download thread hands back to the UI thread.
+struct UpdateResult {
+    bool ok = false;
+    std::wstring path;
+    std::wstring error;
+};
+
 }  // namespace
 
 bool TrayHost::Start(HINSTANCE instance, bool replacement) {
@@ -52,6 +61,10 @@ bool TrayHost::Start(HINSTANCE instance, bool replacement) {
     settings_ = LoadSettings();
     ApplyToConfig(settings_);
     Recents().Load();
+
+    // A previous in-app update renamed that copy to .old; it is not running
+    // now, so the file can go.
+    DeleteFileW((ExecutablePath() + L".old").c_str());
 
     ReconcileAutoStart();
     const bool shortcut =
@@ -207,25 +220,135 @@ void TrayHost::OnUpdateAvailable(const std::wstring& tag) {
     ShowUpdateNote();
 
     // Once per release. The tray menu and the settings window go on saying so
-    // until it is installed; the balloon does not come back at every sign-in.
+    // until it is installed; the popup and the balloon do not come back at
+    // every sign-in.
     if (settings_.updateAnnounced == tag) {
         EE_INFO(L"update: %s was announced before; the tray menu still offers it", tag.c_str());
         return;
     }
     EE_INFO(L"update: announcing %s", tag.c_str());
-    const std::wstring title = L"Explorer Extras " + tag + L" is available";
-    ShowBalloon(title.c_str(), L"Click here to open the download page.");
-    balloon_is_update_ = true;
     settings_.updateAnnounced = tag;
     SaveSettings(settings_);
+
+    // Ask right where the user is looking, rather than only leaving a note in
+    // the tray that most people will never notice.
+    const std::wstring text = L"Explorer Extras " + tag +
+                              L" is available.\n\nInstall it now? The app will download "
+                              L"the new version, replace itself and restart.";
+    const int answer = MessageBoxW(window_, text.c_str(), kAppTitle,
+                                   MB_YESNO | MB_ICONINFORMATION | MB_TOPMOST | MB_SETFOREGROUND);
+    if (answer == IDYES) {
+        StartUpdate();
+        return;
+    }
+    ShowBalloon((L"Explorer Extras " + tag + L" is available").c_str(),
+                L"Click here to install it. The tray menu offers it too.");
+    balloon_is_update_ = true;
+}
+
+void TrayHost::StartUpdate() {
+    if (updating_ || update_tag_.empty()) return;
+    updating_ = true;
+    ShowUpdateNote();
+    EE_INFO(L"update: downloading %s", update_tag_.c_str());
+    ShowBalloon(kAppTitle, L"Downloading the update...");
+    balloon_is_update_ = false;
+
+    const std::wstring tag = update_tag_;
+    HWND window = window_;
+    // Detached: WinHTTP can take a while, and the tray must stay responsive.
+    std::thread([window, tag] {
+        auto* result = new UpdateResult();
+        result->path = DownloadReleaseExe(tag, &result->error);
+        result->ok = !result->path.empty();
+        if (!PostMessageW(window, kUpdateReadyMessage, 0, reinterpret_cast<LPARAM>(result))) {
+            delete result;
+        }
+    }).detach();
+}
+
+void TrayHost::OnUpdateReady(bool ok, const std::wstring& path, const std::wstring& error) {
+    updating_ = false;
+    if (!ok) {
+        EE_WARN(L"update: download failed: %s", error.c_str());
+        const std::wstring text = L"The update could not be downloaded.\n\n" + error +
+                                  L"\n\nOpen the download page instead?";
+        if (MessageBoxW(window_, text.c_str(), kAppTitle,
+                        MB_YESNO | MB_ICONWARNING | MB_TOPMOST) == IDYES) {
+            ShellExecuteW(window_, L"open", ReleasePage(update_tag_).c_str(), nullptr, nullptr,
+                          SW_SHOWNORMAL);
+        }
+        ShowUpdateNote();
+        return;
+    }
+    InstallDownloadedUpdate(path);
+}
+
+void TrayHost::InstallDownloadedUpdate(const std::wstring& downloaded) {
+    const std::wstring current = ExecutablePath();
+    const std::wstring old_path = current + L".old";
+    const auto fail = [this, &downloaded](const std::wstring& reason) {
+        EE_WARN(L"update: install failed: %s", reason.c_str());
+        DeleteFileW(downloaded.c_str());
+        updating_ = false;
+        const std::wstring text = L"The update could not be installed.\n\n" + reason +
+                                  L"\n\nOpen the download page instead?";
+        if (MessageBoxW(window_, text.c_str(), kAppTitle,
+                        MB_YESNO | MB_ICONWARNING | MB_TOPMOST) == IDYES) {
+            ShellExecuteW(window_, L"open", ReleasePage(update_tag_).c_str(), nullptr, nullptr,
+                          SW_SHOWNORMAL);
+        }
+        ShowUpdateNote();
+    };
+
+    // Windows lets a running executable be renamed, but not overwritten. Move
+    // this copy aside, put the new one in its place, and let the new copy
+    // start in our place once we have exited.
+    DeleteFileW(old_path.c_str());
+    if (!MoveFileExW(current.c_str(), old_path.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+        fail(L"Could not move the current version aside (" + std::to_wstring(GetLastError()) + L").");
+        return;
+    }
+    if (!MoveFileExW(downloaded.c_str(), current.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+        const DWORD gle = GetLastError();
+        MoveFileExW(old_path.c_str(), current.c_str(), MOVEFILE_REPLACE_EXISTING);
+        fail(L"Could not put the new version in place (" + std::to_wstring(gle) + L").");
+        return;
+    }
+
+    std::wstring command = L"\"" + current + L"\" --replace " +
+                           std::to_wstring(GetCurrentProcessId());
+    STARTUPINFOW startup{};
+    startup.cb = sizeof(startup);
+    PROCESS_INFORMATION process{};
+    if (!CreateProcessW(current.c_str(), command.data(), nullptr, nullptr, FALSE, 0, nullptr,
+                        nullptr, &startup, &process)) {
+        const DWORD gle = GetLastError();
+        // Put the old copy back so the app still starts next time.
+        DeleteFileW(current.c_str());
+        MoveFileExW(old_path.c_str(), current.c_str(), MOVEFILE_REPLACE_EXISTING);
+        fail(L"Could not start the new version (" + std::to_wstring(gle) + L").");
+        return;
+    }
+    CloseHandle(process.hThread);
+    CloseHandle(process.hProcess);
+    EE_INFO(L"update: installed %s and starting the new copy", update_tag_.c_str());
+
+    // The new copy waits for this process to exit (--replace), then takes over.
+    if (window_) {
+        DestroyWindow(window_);
+        window_ = nullptr;
+    }
 }
 
 void TrayHost::ShowUpdateNote() {
-    settings_window_.SetNote(
-        IDM_CHECK_UPDATES,
-        update_tag_.empty()
-            ? std::wstring()
-            : update_tag_ + L" is available. The tray menu opens its download page.");
+    std::wstring note;
+    if (updating_) {
+        note = L"Downloading " + update_tag_ + L"...";
+    } else if (!update_tag_.empty()) {
+        note = update_tag_ + L" is available. The tray menu installs it.";
+    }
+    settings_window_.SetNote(IDM_CHECK_UPDATES, note);
 }
 
 void TrayHost::ShowContextMenu() {
@@ -239,8 +362,9 @@ void TrayHost::ShowContextMenu() {
     // window now; what is left is the master switch, the folders you might want
     // back, and the two ways out - and, when there is one, a newer release.
     if (!update_tag_.empty()) {
-        const std::wstring text = L"Download " + update_tag_ + L"...";
-        AppendMenuW(menu, MF_STRING, IDM_OPEN_UPDATE, text.c_str());
+        const std::wstring text = updating_ ? L"Downloading " + update_tag_ + L"..."
+                                            : L"Install update " + update_tag_ + L"...";
+        AppendMenuW(menu, MF_STRING | (updating_ ? MF_GRAYED : 0), IDM_OPEN_UPDATE, text.c_str());
         AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     }
     AppendMenuW(menu, MF_STRING | (settings_.enabled ? MF_CHECKED : MF_UNCHECKED), IDM_ENABLED,
@@ -425,10 +549,7 @@ void TrayHost::OnCommand(UINT id) {
             break;
 
         case IDM_OPEN_UPDATE:
-            if (!update_tag_.empty()) {
-                ShellExecuteW(window_, L"open", ReleasePage(update_tag_).c_str(), nullptr, nullptr,
-                              SW_SHOWNORMAL);
-            }
+            StartUpdate();
             break;
 
         case IDM_OPEN_LOG: {
@@ -555,6 +676,12 @@ LRESULT CALLBACK TrayHost::WndProc(HWND window, UINT message, WPARAM wparam, LPA
         case kUpdateAvailableMessage: {
             const std::unique_ptr<std::wstring> tag(reinterpret_cast<std::wstring*>(lparam));
             if (tag) self->OnUpdateAvailable(*tag);
+            return 0;
+        }
+
+        case kUpdateReadyMessage: {
+            const std::unique_ptr<UpdateResult> result(reinterpret_cast<UpdateResult*>(lparam));
+            if (result) self->OnUpdateReady(result->ok, result->path, result->error);
             return 0;
         }
 
